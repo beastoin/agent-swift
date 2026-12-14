@@ -29,6 +29,8 @@ public struct SessionData: Codable {
     public var vphoneVM: String?
     public var vphoneSocket: String?
     public var vphoneIP: String?
+    public var deviceUDID: String?
+    public var deviceTransport: String?
     public var recording: RecordingSession?
     public var lastVideoPath: String?
     public var lastFramePath: String?
@@ -64,7 +66,11 @@ public struct SessionData: Codable {
     }
 
     public var isConnected: Bool {
-        return pid != nil || simulatorUDID != nil || mirrorMode == true || vphoneVM != nil
+        return pid != nil || simulatorUDID != nil || mirrorMode == true || vphoneVM != nil || deviceUDID != nil
+    }
+
+    public var isDeviceMode: Bool {
+        return deviceUDID != nil
     }
 
     public var isSimulatorMode: Bool {
@@ -80,7 +86,7 @@ public struct SessionData: Codable {
     }
 
     public static var empty: SessionData {
-        return SessionData(pid: nil, bundleId: nil, connectedAt: nil, refs: [:], lastSnapshotAt: nil, interactiveSnapshot: nil, simulatorUDID: nil, simulatorDeviceType: nil, mirrorMode: nil, vphoneVM: nil, vphoneSocket: nil, vphoneIP: nil, recording: nil, lastVideoPath: nil, lastFramePath: nil, snapshotMethod: nil, windowID: nil)
+        return SessionData(pid: nil, bundleId: nil, connectedAt: nil, refs: [:], lastSnapshotAt: nil, interactiveSnapshot: nil, simulatorUDID: nil, simulatorDeviceType: nil, mirrorMode: nil, vphoneVM: nil, vphoneSocket: nil, vphoneIP: nil, deviceUDID: nil, deviceTransport: nil, recording: nil, lastVideoPath: nil, lastFramePath: nil, snapshotMethod: nil, windowID: nil)
     }
 }
 

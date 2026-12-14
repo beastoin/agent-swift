@@ -9,7 +9,7 @@ struct AgentSwift: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent-swift",
         abstract: "CLI for AI agents to control macOS apps via Accessibility API",
-        version: "0.14.1",
+        version: "0.15.0",
         subcommands: [
             DoctorCommand.self,
             ConnectCommand.self,
@@ -30,6 +30,7 @@ struct AgentSwift: ParsableCommand {
             RecordCommand.self,
             MenuBarCommand.self,
             CollectArtifactsCommand.self,
+            DismissCommand.self,
             SchemaCommand.self
         ]
     )
@@ -93,6 +94,9 @@ struct DoctorCommand: ParsableCommand {
 
     @Option(name: .long, help: "Diagnose target app TCC/signing (bundle ID or .app path)")
     var targetApp: String?
+
+    @Flag(name: .long, help: "Check physical iOS device prerequisites (pymobiledevice3, USB connection)")
+    var device = false
 
     struct Check: Codable {
         let name: String
@@ -231,6 +235,40 @@ struct DoctorCommand: ParsableCommand {
             }
         }
 
+        // Physical device diagnostics (--device)
+        if device || session.isDeviceMode {
+            let doctorResult = DeviceBridge.doctor()
+            checks.append(Check(
+                name: "pymobiledevice3",
+                status: doctorResult.pymobiledevice3Installed ? "pass" : "fail",
+                message: doctorResult.pymobiledevice3Installed
+                    ? "pymobiledevice3 installed (\(doctorResult.pymobiledevice3Version ?? "unknown"))"
+                    : "pymobiledevice3 not found",
+                fix: doctorResult.pymobiledevice3Installed ? nil : "Install: pip3 install pymobiledevice3"
+            ))
+            checks.append(Check(
+                name: "usb_device",
+                status: doctorResult.deviceConnected ? "pass" : "fail",
+                message: doctorResult.deviceConnected
+                    ? "\(doctorResult.deviceCount) USB device(s) connected"
+                    : "No USB iOS device connected",
+                fix: doctorResult.deviceConnected ? nil : "Connect an iOS device via USB and unlock it"
+            ))
+            if doctorResult.deviceConnected {
+                checks.append(Check(
+                    name: "dtx_accessibility",
+                    status: doctorResult.dtxAccessible ? "pass" : "warn",
+                    message: doctorResult.dtxAccessible
+                        ? "DTX accessibility reachable"
+                        : "DTX accessibility not reachable — WDA fallback needed",
+                    fix: doctorResult.dtxAccessible ? nil : "Ensure Developer Mode is enabled on the device"
+                ))
+            }
+            for errMsg in doctorResult.errors {
+                checks.append(Check(name: "device_error", status: "fail", message: errMsg))
+            }
+        }
+
         // Target app diagnostics (--target-app)
         var targetInfo: TargetInfo? = nil
         if let target = targetApp {
@@ -365,7 +403,7 @@ struct DoctorCommand: ParsableCommand {
 // MARK: - Connect
 
 struct ConnectCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "connect", abstract: "Connect to a macOS app, iOS Simulator, or vphone VM")
+    static let configuration = CommandConfiguration(commandName: "connect", abstract: "Connect to a macOS app, iOS Simulator, vphone VM, or physical iOS device")
 
     @OptionGroup var globals: GlobalOptions
 
@@ -390,6 +428,12 @@ struct ConnectCommand: ParsableCommand {
     @Option(name: .long, help: "Connect to vphone iOS VM (VM name, or 'auto' for auto-detect)")
     var vphone: String?
 
+    @Flag(name: .long, help: "Connect to physical iOS device via USB (auto-detect)")
+    var device = false
+
+    @Option(name: .long, help: "Connect to specific physical iOS device by UDID")
+    var deviceUdid: String?
+
     struct ConnectResult: Codable {
         let connected: Bool
         let pid: Int?
@@ -413,6 +457,11 @@ struct ConnectCommand: ParsableCommand {
 
         if let vmName = vphone {
             try connectVphone(store: store, now: now, vmName: vmName)
+            return
+        }
+
+        if device || deviceUdid != nil {
+            try connectDevice(store: store, now: now)
             return
         }
 
@@ -447,8 +496,8 @@ struct ConnectCommand: ParsableCommand {
             resolvedPid = p
             resolvedBundleId = bid
         } else {
-            Output.printError(code: "INVALID_ARGS", message: "Must specify --pid, --bundle-id, --sim, or --vphone",
-                            hint: "Example: agent-swift connect --bundle-id com.apple.TextEdit\n  or:     agent-swift connect --sim\n  or:     agent-swift connect --vphone <name>", useJson: globals.useJson)
+            Output.printError(code: "INVALID_ARGS", message: "Must specify --pid, --bundle-id, --sim, --vphone, or --device",
+                            hint: "Example: agent-swift connect --bundle-id com.apple.TextEdit\n  or:     agent-swift connect --sim\n  or:     agent-swift connect --vphone <name>\n  or:     agent-swift connect --device", useJson: globals.useJson)
             throw ExitCode(2)
         }
 
@@ -591,6 +640,46 @@ struct ConnectCommand: ParsableCommand {
         }
     }
 
+    private func connectDevice(store: SessionStore, now: String) throws {
+        let bridge: DeviceBridge
+        do {
+            if let providedUdid = deviceUdid {
+                bridge = try DeviceBridge.connect(udid: providedUdid)
+            } else {
+                bridge = try DeviceBridge.autoDetect()
+            }
+        } catch let error as DeviceError {
+            Output.printError(code: error.code, message: error.description,
+                            hint: error.hint, useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+
+        var transport = "dtx"
+        if let _ = try? bridge.listElements() {
+            transport = "dtx"
+        } else if DeviceWDA(udid: bridge.udid).status() {
+            transport = "wda"
+        }
+
+        var session = SessionData.empty
+        session.connectedAt = now
+        session.deviceUDID = bridge.udid
+        session.deviceTransport = transport
+
+        try store.save(session)
+
+        let result = ConnectResult(connected: true, pid: nil, bundleId: nil,
+                                   connectedAt: now, mode: "device",
+                                   simulatorUDID: nil, simulatorDeviceType: nil)
+
+        if globals.useJson {
+            print(Output.json(result))
+        } else {
+            print("Connected to iOS device: \(bridge.udid)")
+            print("Transport: \(transport)")
+        }
+    }
+
     private func connectVphone(store: SessionStore, now: String, vmName: String) throws {
         let bridge: VphoneBridge
         do {
@@ -682,7 +771,7 @@ struct StatusCommand: ParsableCommand {
 
     func run() throws {
         let session = SessionStore().load()
-        let mode: String? = session.isConnected ? (session.isVphoneMode ? "vphone" : session.isMirrorMode ? "mirror" : session.isSimulatorMode ? "simulator" : "desktop") : nil
+        let mode: String? = session.isConnected ? (session.isDeviceMode ? "device" : session.isVphoneMode ? "vphone" : session.isMirrorMode ? "mirror" : session.isSimulatorMode ? "simulator" : "desktop") : nil
         let isDesktop = mode == "desktop"
         let result = StatusResult(
             connected: session.isConnected,
@@ -706,6 +795,9 @@ struct StatusCommand: ParsableCommand {
                     if let socket = session.vphoneSocket {
                         print("Socket: \(socket)")
                     }
+                } else if session.isDeviceMode {
+                    print("Connected to iOS device: \(session.deviceUDID ?? "unknown")")
+                    print("Transport: \(session.deviceTransport ?? "auto")")
                 } else if session.isMirrorMode {
                     print("Connected via iPhone Mirroring")
                 } else if session.isSimulatorMode {
@@ -786,6 +878,11 @@ struct SnapshotCommand: ParsableCommand {
 
         if session.isVphoneMode {
             try snapshotVphone(store: store, session: &session)
+            return
+        }
+
+        if session.isDeviceMode, let udid = session.deviceUDID {
+            try snapshotDevice(store: store, session: &session, udid: udid)
             return
         }
 
@@ -931,6 +1028,79 @@ struct SnapshotCommand: ParsableCommand {
         }
     }
 
+    private func snapshotDevice(store: SessionStore, session: inout SessionData, udid: String) throws {
+        let bridge = DeviceBridge(udid: udid)
+        let deviceElements: [DeviceElement]
+        do {
+            deviceElements = try bridge.listElements()
+        } catch let dtxError as DeviceError {
+            // DTX failed — try WDA fallback
+            let wda = DeviceWDA(udid: udid)
+            do {
+                deviceElements = try wda.listElements()
+                session.deviceTransport = "wda"
+                try store.save(session)
+            } catch let wdaError as WDAError {
+                Output.printError(code: wdaError.code, message: wdaError.description,
+                                hint: wdaError.hint, useJson: globals.useJson)
+                throw ExitCode(2)
+            } catch {
+                Output.printError(code: dtxError.code, message: dtxError.description,
+                                hint: dtxError.hint, useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+        }
+
+        var allElements = deviceElements
+        if interactive {
+            allElements = allElements.filter { $0.enabled && ($0.role != nil || $0.label != nil) }
+        }
+
+        var refs: [String: SessionData.RefEntry] = [:]
+        var elements: [(ref: String, node: AXNode)] = []
+
+        for (i, el) in allElements.enumerated() {
+            let ref = "e\(i)"
+            let bounds: SessionData.RefEntry.Bounds? = el.frame.map {
+                SessionData.RefEntry.Bounds(x: $0.x, y: $0.y, width: $0.width, height: $0.height)
+            }
+            refs[ref] = SessionData.RefEntry(
+                role: el.role ?? "unknown",
+                label: el.label,
+                identifier: el.identifier,
+                enabled: el.enabled,
+                focused: false,
+                bounds: bounds,
+                actions: el.identifier != nil ? ["AXPress"] : []
+            )
+
+            let node = AXNode(
+                role: el.role ?? "unknown", subrole: nil,
+                title: el.label, axDescription: nil, value: el.value,
+                identifier: el.identifier, childStaticText: nil,
+                enabled: el.enabled, focused: false,
+                position: el.frame.map { CGPoint(x: $0.x, y: $0.y) },
+                size: el.frame.map { CGSize(width: $0.width, height: $0.height) },
+                actions: el.identifier != nil ? ["AXPress"] : [],
+                children: [])
+            elements.append((ref, node))
+        }
+
+        session.refs = refs
+        session.lastSnapshotAt = ISO8601DateFormatter().string(from: Date())
+        session.interactiveSnapshot = interactive
+        try store.save(session)
+
+        let devFieldSet = try resolveFieldSet()
+        if ndjson {
+            print(SnapshotFormatter.formatNdjson(elements: elements, fields: devFieldSet))
+        } else if globals.useJson {
+            print(SnapshotFormatter.formatJson(elements: elements, fields: devFieldSet))
+        } else {
+            print(SnapshotFormatter.formatHuman(elements: elements, fields: devFieldSet))
+        }
+    }
+
     private func snapshotVphone(store: SessionStore, session: inout SessionData) throws {
         guard let vmName = session.vphoneVM else {
             Output.printError(code: "NOT_CONNECTED", message: "No vphone VM in session",
@@ -1059,6 +1229,40 @@ struct PressCommand: ParsableCommand {
                 throw ExitCode(2)
             }
             return
+        }
+
+        if session.isDeviceMode, let udid = session.deviceUDID {
+            let bridge = DeviceBridge(udid: udid)
+            if let identifier = refEntry.identifier {
+                do {
+                    try bridge.pressElement(identifier: identifier)
+                    let result = PressResult(pressed: ref, success: true, method: "dtx")
+                    if globals.useJson { print(Output.json(result)) }
+                    else { print("Pressed \(ref) (DTX)") }
+                    return
+                } catch {
+                    // DTX press failed — fall through to WDA coordinate tap
+                }
+            }
+            if let bounds = refEntry.bounds {
+                let cx = bounds.x + bounds.width / 2
+                let cy = bounds.y + bounds.height / 2
+                let wda = DeviceWDA(udid: udid)
+                do {
+                    try wda.tap(x: cx, y: cy)
+                    let result = PressResult(pressed: ref, success: true, method: "wda")
+                    if globals.useJson { print(Output.json(result)) }
+                    else { print("Pressed \(ref) (WDA tap at \(Int(cx)),\(Int(cy)))") }
+                    return
+                } catch let error as WDAError {
+                    Output.printError(code: error.code, message: error.description,
+                                    hint: error.hint, useJson: globals.useJson)
+                    throw ExitCode(2)
+                }
+            }
+            Output.printError(code: "NO_PRESS_TARGET", message: "Element \(ref) has no identifier or bounds",
+                            hint: "Re-run: agent-swift snapshot -i", useJson: globals.useJson)
+            throw ExitCode(2)
         }
 
         if session.isSimulatorMode, let udid = session.simulatorUDID {
@@ -1885,6 +2089,33 @@ struct ScreenshotCommand: ParsableCommand {
             return
         }
 
+        if session.isDeviceMode, let udid = session.deviceUDID {
+            let bridge = DeviceBridge(udid: udid)
+            do {
+                try bridge.screenshot(path: outputPath)
+                if globals.useJson {
+                    print(Output.json(ScreenshotResult(path: outputPath, success: true, mode: "device")))
+                } else {
+                    print("Screenshot saved to \(outputPath)")
+                }
+            } catch {
+                let wda = DeviceWDA(udid: udid)
+                do {
+                    try wda.screenshot(path: outputPath)
+                    if globals.useJson {
+                        print(Output.json(ScreenshotResult(path: outputPath, success: true, mode: "device-wda")))
+                    } else {
+                        print("Screenshot saved to \(outputPath) (via WDA)")
+                    }
+                } catch let wdaErr as WDAError {
+                    Output.printError(code: wdaErr.code, message: wdaErr.description,
+                                    hint: wdaErr.hint, useJson: globals.useJson)
+                    throw ExitCode(2)
+                }
+            }
+            return
+        }
+
         if session.isMirrorMode {
             let mirror = MirrorBridge()
             do {
@@ -2442,6 +2673,11 @@ struct ClickCommand: ParsableCommand {
             return
         }
 
+        if session.isDeviceMode, let udid = session.deviceUDID {
+            try clickDevice(session: session, udid: udid)
+            return
+        }
+
         if session.isMirrorMode {
             try clickMirror()
             return
@@ -2662,6 +2898,57 @@ struct ClickCommand: ParsableCommand {
         }
     }
 
+    private func clickDevice(session: SessionData, udid: String) throws {
+        let tapX: Double
+        let tapY: Double
+        let clickLabel: String
+
+        if target.hasPrefix("@") || target.hasPrefix("e") {
+            let refKey = target.hasPrefix("@") ? String(target.dropFirst()) : target
+            guard let refEntry = session.refs[refKey] else {
+                Output.printError(code: "ELEMENT_NOT_FOUND", message: "Element not found: \(target)",
+                                hint: "Re-run: agent-swift snapshot -i", useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+            guard let bounds = refEntry.bounds else {
+                Output.printError(code: "NO_BOUNDS", message: "Element \(target) has no position",
+                                hint: "Re-run: agent-swift snapshot -i", useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+            tapX = bounds.x + bounds.width / 2
+            tapY = bounds.y + bounds.height / 2
+            clickLabel = target.hasPrefix("@") ? target : "@\(target)"
+        } else {
+            guard let x = Double(target), let yCoord = y else {
+                Output.printError(code: "INVALID_INPUT", message: "Invalid click target: \(target)",
+                                hint: "Use @eN for element ref or 'x y' for coordinates", useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+            tapX = x
+            tapY = yCoord
+            clickLabel = "\(Int(x)),\(Int(yCoord))"
+        }
+
+        let wda = DeviceWDA(udid: udid)
+        do {
+            try wda.tap(x: tapX, y: tapY)
+            if globals.useJson {
+                print(Output.json(ClickResult(
+                    clicked: clickLabel, x: tapX, y: tapY, success: true,
+                    mode: "device",
+                    iosPoint: ["x": tapX, "y": tapY],
+                    screenPoint: nil
+                )))
+            } else {
+                print("Tapped device (\(Int(tapX)), \(Int(tapY)))")
+            }
+        } catch let error as WDAError {
+            Output.printError(code: error.code, message: error.description,
+                            hint: error.hint, useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+    }
+
     private func clickMirror() throws {
         guard let tapX = Double(target), let tapY = y else {
             Output.printError(code: "INVALID_INPUT", message: "Mirror mode requires x y coordinates",
@@ -2735,6 +3022,21 @@ struct TypeCommand: ParsableCommand {
                 print(Output.json(result))
             } else {
                 print("[dry-run] Would type \"\(text)\"")
+            }
+            return
+        }
+
+        if session.isDeviceMode, let udid = session.deviceUDID {
+            let wda = DeviceWDA(udid: udid)
+            do {
+                try wda.typeText(text)
+                let result = TypeResult(typed: text, success: true, method: "wda")
+                if globals.useJson { print(Output.json(result)) }
+                else { print("Typed \"\(text)\" (WDA)") }
+            } catch let error as WDAError {
+                Output.printError(code: error.code, message: error.description,
+                                hint: error.hint, useJson: globals.useJson)
+                throw ExitCode(2)
             }
             return
         }
@@ -2981,6 +3283,21 @@ struct SwipeCommand: ParsableCommand {
 
         if session.isVphoneMode {
             try swipeVphone(session: session)
+            return
+        }
+
+        if session.isDeviceMode, let udid = session.deviceUDID {
+            let wda = DeviceWDA(udid: udid)
+            do {
+                try wda.swipe(fromX: fromX, fromY: fromY, toX: toX, toY: toY, duration: duration)
+                let result = SwipeResult(from: ["x": fromX, "y": fromY], to: ["x": toX, "y": toY], success: true)
+                if globals.useJson { print(Output.json(result)) }
+                else { print("Swiped from (\(Int(fromX)),\(Int(fromY))) to (\(Int(toX)),\(Int(toY))) (WDA)") }
+            } catch let error as WDAError {
+                Output.printError(code: error.code, message: error.description,
+                                hint: error.hint, useJson: globals.useJson)
+                throw ExitCode(2)
+            }
             return
         }
 
@@ -4867,10 +5184,105 @@ func allSchemas() -> [CommandSchema] { return [
             .init(name: "--out", type: "string", defaultValue: nil),
             .init(name: "--json", type: "bool", defaultValue: "false")
         ], exitCodes: ["0": "success", "2": "error"]),
+    CommandSchema(name: "dismiss", description: "Accept or cancel an iOS alert/dialog on a physical device",
+        args: [], flags: [
+            .init(name: "--action", type: "string", defaultValue: "accept"),
+            .init(name: "--check", type: "bool", defaultValue: "false"),
+            .init(name: "--json", type: "bool", defaultValue: "false")
+        ], exitCodes: ["0": "success/alert-present", "1": "no-alert (--check only)", "2": "error"]),
     CommandSchema(name: "schema", description: "Show command schema",
         args: [.init(name: "command", type: "string", required: false)],
         flags: [], exitCodes: ["0": "success", "2": "error"]),
 ]}
+
+// MARK: - Dismiss
+
+struct DismissCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "dismiss", abstract: "Accept or cancel an iOS alert/dialog on a physical device")
+
+    @OptionGroup var globals: GlobalOptions
+
+    @Option(name: .long, help: "Alert action: accept or cancel")
+    var action: String = "accept"
+
+    @Flag(name: .long, help: "Check if alert is present (exit 0 = yes, exit 1 = no)")
+    var check = false
+
+    struct DismissResult: Codable {
+        let dismissed: Bool
+        let action: String?
+        let alertPresent: Bool?
+    }
+
+    func run() throws {
+        let store = SessionStore()
+        let session = store.load()
+
+        guard session.isDeviceMode, let udid = session.deviceUDID else {
+            Output.printError(code: "NOT_DEVICE_MODE",
+                            message: "dismiss requires device mode — connect with: agent-swift connect --device",
+                            hint: "Run: agent-swift connect --device", useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+
+        if globals.dryRun {
+            let result = DismissResult(dismissed: false, action: check ? nil : action, alertPresent: nil)
+            if globals.useJson { print(Output.json(result)) }
+            else { print("[dry-run] Would \(check ? "check alert" : "\(action) alert") on device \(udid)") }
+            return
+        }
+
+        let wda = DeviceWDA(udid: udid)
+
+        if check {
+            let present = wda.isAlertPresent()
+            let result = DismissResult(dismissed: false, action: nil, alertPresent: present)
+            if globals.useJson {
+                print(Output.json(result))
+            } else {
+                print(present ? "Alert is present" : "No alert present")
+            }
+            if !present { throw ExitCode(1) }
+            return
+        }
+
+        // Try WDA first, then DTX fallback
+        do {
+            if action == "cancel" {
+                try wda.dismissAlert()
+            } else {
+                try wda.acceptAlert()
+            }
+            let result = DismissResult(dismissed: true, action: action, alertPresent: nil)
+            if globals.useJson { print(Output.json(result)) }
+            else { print("Alert \(action == "cancel" ? "dismissed" : "accepted")") }
+        } catch let wdaErr as WDAError {
+            // WDA failed — try DTX fallback: find alert button by label and press
+            let bridge = DeviceBridge(udid: udid)
+            do {
+                let elements = try bridge.listElements()
+                let targetLabel = action == "cancel" ? ["Cancel", "Don't Allow", "Deny", "Not Now"] : ["Allow", "OK", "Accept", "Continue", "Open"]
+                if let button = elements.first(where: { el in
+                    guard let label = el.label else { return false }
+                    return targetLabel.contains(where: { label.localizedCaseInsensitiveContains($0) })
+                }), let identifier = button.identifier {
+                    try bridge.pressElement(identifier: identifier)
+                    let result = DismissResult(dismissed: true, action: action, alertPresent: nil)
+                    if globals.useJson { print(Output.json(result)) }
+                    else { print("Alert \(action == "cancel" ? "dismissed" : "accepted") (via DTX)") }
+                } else {
+                    Output.printError(code: wdaErr.code, message: "No alert found to \(action)",
+                                    hint: wdaErr.hint, useJson: globals.useJson)
+                    throw ExitCode(2)
+                }
+            } catch let dtxErr as DeviceError {
+                Output.printError(code: dtxErr.code, message: dtxErr.description,
+                                hint: dtxErr.hint, useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+        }
+    }
+}
 
 struct SchemaCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "schema", abstract: "Show command schema")
