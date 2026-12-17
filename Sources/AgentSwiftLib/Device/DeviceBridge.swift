@@ -134,12 +134,104 @@ public struct DeviceBridge {
     }
 
     public func pressElement(identifier: String) throws {
+        let result = Self.runPython3(Self.dtxPressScript, args: [udid, identifier], timeout: 20)
+        guard result.1 == 0 else {
+            throw DeviceError.commandFailed("DTX press failed: \(result.0)")
+        }
+    }
+
+    public func pressElementByCaption(_ caption: String) throws {
+        let result = Self.runPython3(Self.dtxPressScript, args: [udid, "--caption", caption], timeout: 30)
+        guard result.1 == 0 else {
+            throw DeviceError.commandFailed("DTX press by caption failed: \(result.0)")
+        }
+    }
+
+    // MARK: - WDA (WebDriverAgent)
+
+    public func wdaTap(label: String, passcode: String? = nil) throws {
+        let result = Self.runPython3(Self.wdaTapScript, args: [udid, label] + (passcode.map { [$0] } ?? []), timeout: 75)
+        guard result.1 == 0 else {
+            throw DeviceError.commandFailed("WDA tap failed: \(result.0)")
+        }
+    }
+
+    public func wdaListItems() throws -> [[String: Any]] {
         let (output, exitCode) = Self.runPymobiledevice3([
-            "developer", "accessibility", "perform-press",
-            "--udid", udid, identifier
+            "developer", "wda", "list-items",
+            "--xctrunner", "com.facebook.WebDriverAgentRunner.xctrunner",
+            "--udid", udid
+        ], timeout: 30)
+        guard exitCode == 0 else {
+            throw DeviceError.commandFailed("WDA list-items failed: \(output)")
+        }
+        guard let data = output.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return json
+    }
+
+    public func wdaType(text: String) throws {
+        let (output, exitCode) = Self.runPymobiledevice3([
+            "developer", "wda", "type", text,
+            "--xctrunner", "com.facebook.WebDriverAgentRunner.xctrunner",
+            "--udid", udid
         ], timeout: 15)
         guard exitCode == 0 else {
-            throw DeviceError.commandFailed("press failed: \(output)")
+            throw DeviceError.commandFailed("WDA type failed: \(output)")
+        }
+    }
+
+    // MARK: - HID Input
+
+    public func hidTap(x: Double, y: Double) throws {
+        let (output, exitCode) = Self.runPymobiledevice3([
+            "developer", "core-device", "hid", "tap",
+            String(x), String(y),
+            "--udid", udid
+        ], timeout: 10)
+        guard exitCode == 0 else {
+            throw DeviceError.commandFailed("HID tap failed: \(output)")
+        }
+    }
+
+    public func hidKeyPress(usagePage: Int, usageCode: Int) throws {
+        let (output, exitCode) = Self.runPymobiledevice3([
+            "developer", "core-device", "hid", "raw-button",
+            String(format: "0x%02X", usagePage),
+            String(format: "0x%02X", usageCode),
+            "press",
+            "--udid", udid
+        ], timeout: 10)
+        guard exitCode == 0 else {
+            throw DeviceError.commandFailed("HID key press failed: \(output)")
+        }
+    }
+
+    public func enterPasscode(_ passcode: String) throws {
+        let keyMap: [Character: Int] = [
+            "0": 0x27, "1": 0x1E, "2": 0x1F, "3": 0x20,
+            "4": 0x21, "5": 0x22, "6": 0x23, "7": 0x24,
+            "8": 0x25, "9": 0x26
+        ]
+        for digit in passcode {
+            guard let usageCode = keyMap[digit] else {
+                throw DeviceError.commandFailed("Invalid passcode digit: \(digit)")
+            }
+            try hidKeyPress(usagePage: 0x07, usageCode: usageCode)
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+
+    public func hidDrag(fromX: Double, fromY: Double, toX: Double, toY: Double) throws {
+        let (output, exitCode) = Self.runPymobiledevice3([
+            "developer", "core-device", "hid", "drag",
+            String(fromX), String(fromY), String(toX), String(toY),
+            "--udid", udid
+        ], timeout: 10)
+        guard exitCode == 0 else {
+            throw DeviceError.commandFailed("HID drag failed: \(output)")
         }
     }
 
@@ -201,7 +293,184 @@ public struct DeviceBridge {
         return result
     }
 
+    // MARK: - Python Scripts (embedded)
+
+    static let dtxPressScript = """
+    import asyncio, json, sys
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.services.accessibilityaudit import AccessibilityAudit
+    async def main():
+        udid, mode = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "id"
+        target = sys.argv[3] if len(sys.argv) > 3 else sys.argv[2] if mode != "--caption" else sys.argv[3]
+        if mode == "--caption":
+            target = sys.argv[3]
+        else:
+            target = sys.argv[2]
+            mode = "id"
+        lockdown = await create_using_usbmux(serial=udid)
+        async with AccessibilityAudit(lockdown=lockdown) as audit:
+            async for el in audit.iter_elements():
+                caption = el.caption or ""
+                uid = el.estimated_uid if hasattr(el, 'estimated_uid') else ""
+                if mode == "--caption" and target.lower() in caption.lower():
+                    await audit.perform_press(el.element.identifier)
+                    print(json.dumps({"success": True, "pressed": caption}))
+                    return
+                elif mode == "id" and uid == target:
+                    await audit.perform_press(el.element.identifier)
+                    print(json.dumps({"success": True, "pressed": caption}))
+                    return
+            print(json.dumps({"error": "not_found"}))
+            sys.exit(1)
+    asyncio.run(main())
+    """
+
+    static let wdaTapScript = """
+    import asyncio, json, sys, os, shutil
+
+    UDID = sys.argv[1]
+    TARGET_LABEL = sys.argv[2]
+    PASSCODE = sys.argv[3] if len(sys.argv) > 3 else None
+
+    PYMD3 = None
+    for p in ["/usr/local/bin/pymobiledevice3", "/opt/homebrew/bin/pymobiledevice3"]:
+        if os.path.isfile(p):
+            PYMD3 = p
+            break
+    if PYMD3 is None:
+        PYMD3 = shutil.which("pymobiledevice3")
+
+    key_map = {"0":"0x27","1":"0x1E","2":"0x1F","3":"0x20",
+               "4":"0x21","5":"0x22","6":"0x23","7":"0x24",
+               "8":"0x25","9":"0x26"}
+
+    async def main():
+        from pymobiledevice3.remote.userspace_tunnel import establish_userspace_rsd
+        from pymobiledevice3.services.wda import WdaServiceClient, DEFAULT_WDA_PORT
+        from pymobiledevice3.services.dvt.testmanaged.xcuitest import TestConfig, XCUITestService
+        from pymobiledevice3 import usbmux
+        from pymobiledevice3.exceptions import ConnectionFailedError
+        from contextlib import suppress
+
+        rsd = await establish_userspace_rsd(serial=UDID)
+        cfg = await TestConfig.create_for(rsd, runner_bundle_id="com.facebook.WebDriverAgentRunner.xctrunner")
+        ts = XCUITestService(rsd)
+        xctrunner_task = asyncio.create_task(ts.run(cfg))
+
+        if PASSCODE:
+            await asyncio.sleep(2)
+            for d in PASSCODE:
+                code = key_map.get(d)
+                if code:
+                    proc = await asyncio.create_subprocess_exec(
+                        PYMD3, "developer", "core-device", "hid",
+                        "raw-button", "0x07", code, "press", "--udid", UDID,
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    await proc.wait()
+                    await asyncio.sleep(0.3)
+
+        deadline = asyncio.get_running_loop().time() + 30.0
+        while True:
+            if xctrunner_task.done():
+                xctrunner_task.result()
+                raise RuntimeError("XCTest runner exited")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError("WDA did not start within 30s")
+            dev = await usbmux.select_device(UDID)
+            try:
+                probe = await dev.connect(DEFAULT_WDA_PORT)
+                probe.close()
+                break
+            except (ConnectionFailedError, ConnectionRefusedError, OSError):
+                await asyncio.sleep(0.5)
+
+        await asyncio.sleep(3)
+        client = WdaServiceClient(service_provider=rsd, port=DEFAULT_WDA_PORT, timeout=15.0)
+        sid = await client.start_session()
+
+        for strategy in ["accessibility id", "name"]:
+            try:
+                eid = await asyncio.wait_for(
+                    client.find_element(using=strategy, value=TARGET_LABEL, session_id=sid), timeout=10)
+                await asyncio.wait_for(
+                    client.click(element_id=eid, session_id=sid), timeout=10)
+                print(json.dumps({"success": True, "tapped": TARGET_LABEL, "strategy": strategy}))
+                xctrunner_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await xctrunner_task
+                return
+            except Exception:
+                continue
+
+        xctrunner_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await xctrunner_task
+        print(json.dumps({"success": False, "error": "element not found"}), file=sys.stderr)
+        sys.exit(1)
+
+    asyncio.run(main())
+    """
+
     // MARK: - Process Execution
+
+    public static func runPython3(_ script: String, args: [String], timeout: TimeInterval = 30) -> (String, Int32) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", script] + args
+
+        let pipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+        } catch {
+            return ("Failed to run python3: \(error)", 1)
+        }
+
+        let group = DispatchGroup()
+        var stdoutData = Data()
+        var stderrData = Data()
+
+        group.enter()
+        DispatchQueue.global().async {
+            stdoutData = pipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            stderrData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        timer.schedule(deadline: .now() + timeout)
+        let timedOut = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+        timedOut.initialize(to: false)
+        timer.setEventHandler {
+            if process.isRunning {
+                timedOut.pointee = true
+                process.terminate()
+            }
+        }
+        timer.resume()
+
+        process.waitUntilExit()
+        timer.cancel()
+        group.wait()
+
+        let didTimeout = timedOut.pointee
+        timedOut.deallocate()
+
+        if didTimeout {
+            return ("python3 command timed out after \(Int(timeout))s", 124)
+        }
+
+        let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
+        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
+        return (stdout.isEmpty ? stderr : stdout, process.terminationStatus)
+    }
 
     public static func runPymobiledevice3(_ args: [String], timeout: TimeInterval = 30) -> (String, Int32) {
         let process = Process()
@@ -268,7 +537,7 @@ public struct DeviceBridge {
         return (stdout.isEmpty ? stderr : stdout, process.terminationStatus)
     }
 
-    static func findPymobiledevice3() -> String? {
+    public static func findPymobiledevice3() -> String? {
         let candidates = [
             "/usr/local/bin/pymobiledevice3",
             "/opt/homebrew/bin/pymobiledevice3",
@@ -407,10 +676,24 @@ public struct DeviceBridge {
     }
 
     private static func parseOneElement(_ dict: [String: Any]) -> DeviceElement? {
-        let identifier = dict["AXUniqueId"] as? String ?? dict["identifier"] as? String
-        let label = dict["AXLabel"] as? String ?? dict["label"] as? String
-        let role = dict["AXRole"] as? String ?? dict["role"] as? String ?? dict["type"] as? String
+        var identifier = dict["AXUniqueId"] as? String ?? dict["identifier"] as? String
+        var label = dict["AXLabel"] as? String ?? dict["label"] as? String
+        var role = dict["AXRole"] as? String ?? dict["role"] as? String ?? dict["type"] as? String
         let value = dict["AXValue"] as? String ?? dict["value"] as? String
+
+        // DTX accessibility list-items uses caption/estimated_uid/platform_identifier
+        if identifier == nil {
+            identifier = dict["estimated_uid"] as? String ?? dict["platform_identifier"] as? String
+        }
+        if label == nil || role == nil, let caption = dict["caption"] as? String ?? dict["spoken_description"] as? String {
+            let parts = caption.components(separatedBy: ", ")
+            if parts.count >= 2 {
+                if label == nil { label = parts.dropLast().joined(separator: ", ") }
+                if role == nil { role = parts.last }
+            } else if label == nil {
+                label = caption
+            }
+        }
 
         let enabled: Bool
         if let e = dict["AXEnabled"] as? Bool ?? dict["enabled"] as? Bool {

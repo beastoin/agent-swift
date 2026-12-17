@@ -31,6 +31,7 @@ public struct SessionData: Codable {
     public var vphoneIP: String?
     public var deviceUDID: String?
     public var deviceTransport: String?
+    public var devicePasscode: String?
     public var recording: RecordingSession?
     public var lastVideoPath: String?
     public var lastFramePath: String?
@@ -86,7 +87,7 @@ public struct SessionData: Codable {
     }
 
     public static var empty: SessionData {
-        return SessionData(pid: nil, bundleId: nil, connectedAt: nil, refs: [:], lastSnapshotAt: nil, interactiveSnapshot: nil, simulatorUDID: nil, simulatorDeviceType: nil, mirrorMode: nil, vphoneVM: nil, vphoneSocket: nil, vphoneIP: nil, deviceUDID: nil, deviceTransport: nil, recording: nil, lastVideoPath: nil, lastFramePath: nil, snapshotMethod: nil, windowID: nil)
+        return SessionData(pid: nil, bundleId: nil, connectedAt: nil, refs: [:], lastSnapshotAt: nil, interactiveSnapshot: nil, simulatorUDID: nil, simulatorDeviceType: nil, mirrorMode: nil, vphoneVM: nil, vphoneSocket: nil, vphoneIP: nil, deviceUDID: nil, deviceTransport: nil, devicePasscode: nil, recording: nil, lastVideoPath: nil, lastFramePath: nil, snapshotMethod: nil, windowID: nil)
     }
 }
 

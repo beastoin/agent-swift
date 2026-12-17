@@ -112,40 +112,69 @@ public struct DeviceWDA {
         }
     }
 
-    // MARK: - Alert Handling
+    // MARK: - Alert Handling (via DTX accessibility: list-items + press)
+
+    private static let acceptLabels = ["Allow", "OK", "Accept", "Continue", "Open", "Yes",
+                                        "Allow While Using App", "Allow Full Access"]
+    private static let dismissLabels = ["Don\u{2019}t Allow", "Don't Allow", "Cancel", "Deny",
+                                         "Not Now", "No", "Dismiss", "Block"]
+
+    private func dtxElements() throws -> [DeviceElement] {
+        let bridge = DeviceBridge(udid: udid)
+        return try bridge.listElements()
+    }
+
+    private func findAlertButton(labels: [String]) throws -> DeviceElement? {
+        let elements = try dtxElements()
+        return elements.first { el in
+            guard let elLabel = el.label else { return false }
+            return labels.contains(where: { elLabel == $0 })
+        }
+    }
 
     public func acceptAlert() throws {
-        let (output, exitCode) = DeviceBridge.runPymobiledevice3([
-            "developer", "wda", "alert-accept",
-            "--udid", udid
-        ], timeout: 10)
-        guard exitCode == 0 else {
-            if output.lowercased().contains("no alert") {
-                throw WDAError.noAlert
-            }
-            throw WDAError.commandFailed("accept alert failed: \(output)")
+        guard let button = try findAlertButton(labels: Self.acceptLabels),
+              let ident = button.identifier else {
+            throw WDAError.noAlert
         }
+        let bridge = DeviceBridge(udid: udid)
+        try bridge.pressElement(identifier: ident)
     }
 
     public func dismissAlert() throws {
-        let (output, exitCode) = DeviceBridge.runPymobiledevice3([
-            "developer", "wda", "alert-dismiss",
-            "--udid", udid
-        ], timeout: 10)
-        guard exitCode == 0 else {
-            if output.lowercased().contains("no alert") {
-                throw WDAError.noAlert
-            }
-            throw WDAError.commandFailed("dismiss alert failed: \(output)")
+        guard let button = try findAlertButton(labels: Self.dismissLabels),
+              let ident = button.identifier else {
+            throw WDAError.noAlert
         }
+        let bridge = DeviceBridge(udid: udid)
+        try bridge.pressElement(identifier: ident)
     }
 
     public func isAlertPresent() -> Bool {
-        let (output, exitCode) = DeviceBridge.runPymobiledevice3([
-            "developer", "wda", "alert-text",
-            "--udid", udid
-        ], timeout: 10)
-        return exitCode == 0 && !output.lowercased().contains("no alert")
+        let allLabels = Self.acceptLabels + Self.dismissLabels
+        guard let elements = try? dtxElements() else { return false }
+        return elements.contains { el in
+            guard let elLabel = el.label else { return false }
+            return allLabels.contains(where: { elLabel == $0 })
+        }
+    }
+
+    public func getAlertText() throws -> String {
+        let elements = try dtxElements()
+        let allLabels = Self.acceptLabels + Self.dismissLabels
+        let hasAlertButton = elements.contains { el in
+            guard let elLabel = el.label else { return false }
+            return allLabels.contains(where: { elLabel == $0 })
+        }
+        guard hasAlertButton else { throw WDAError.noAlert }
+        let textLabels = elements.compactMap { $0.label }
+            .filter { label in !allLabels.contains(where: { label == $0 }) }
+        return textLabels.joined(separator: "\n")
+    }
+
+    public func getAlertButtons() throws -> [String] {
+        let elements = try dtxElements()
+        return elements.compactMap { $0.label }
     }
 
     // MARK: - Element Listing (WDA)
