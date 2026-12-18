@@ -9,7 +9,7 @@ struct AgentSwift: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent-swift",
         abstract: "CLI for AI agents to control macOS apps via Accessibility API",
-        version: "0.16.2",
+        version: "0.17.0",
         subcommands: [
             DoctorCommand.self,
             ConnectCommand.self,
@@ -5627,6 +5627,7 @@ struct PermissionCommand: ParsableCommand {
         subcommands: [
             PermissionGrantCommand.self,
             PermissionDenyCommand.self,
+            PermissionPreGrantCommand.self,
         ],
         defaultSubcommand: PermissionGrantCommand.self
     )
@@ -5724,6 +5725,232 @@ struct PermissionDenyCommand: ParsableCommand {
             throw ExitCode(2)
         }
     }
+}
+
+// MARK: - Permission Pre-Grant
+
+struct PermissionPreGrantCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "pre-grant",
+        abstract: "Build, install, and run a stub app to pre-grant all iOS permissions for a bundle ID"
+    )
+
+    @OptionGroup var globals: GlobalOptions
+
+    @Option(name: .long, help: "Target bundle ID to pre-grant permissions for")
+    var bundleId: String
+
+    @Option(name: .long, help: "Device UDID (auto-detected if one device connected)")
+    var udid: String?
+
+    @Option(name: .long, help: "Apple Development Team ID for code signing")
+    var teamId: String = "P83NR487HZ"
+
+    @Option(name: .long, help: "Max seconds to wait for each permission dialog (default 5)")
+    var dialogTimeout: Int = 5
+
+    @Flag(name: .long, help: "Keep the stub app installed after granting (default: remove it)")
+    var keep = false
+
+    struct PreGrantResult: Codable {
+        let bundleId: String
+        let granted: Int
+        let dialogs: [String]
+        let steps: [StepResult]
+    }
+
+    struct StepResult: Codable {
+        let step: String
+        let success: Bool
+        var message: String? = nil
+    }
+
+    func run() throws {
+        var steps: [StepResult] = []
+
+        // Step 1: Resolve device UDID
+        let deviceUdid: String
+        if let u = udid {
+            deviceUdid = u
+        } else {
+            let (out, ec) = shell("pymobiledevice3 usbmux list --usb --no-color -o json 2>/dev/null")
+            guard ec == 0, let data = out.data(using: .utf8),
+                  let devices = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                  let first = devices.first, let u = first["UniqueDeviceID"] as? String ?? first["SerialNumber"] as? String else {
+                Output.printError(code: "NO_DEVICE", message: "No iOS device found",
+                                hint: "Connect a device via USB or pass --udid", useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+            deviceUdid = u
+        }
+        steps.append(StepResult(step: "detect_device", success: true, message: deviceUdid))
+        if !globals.useJson { print("Device: \(deviceUdid)") }
+
+        // Step 2: Generate Xcode project
+        let tmpDir = "/tmp/PermissionGranter-\(ProcessInfo.processInfo.processIdentifier)"
+        let srcDir = tmpDir
+        let projDir = "\(tmpDir)/PermissionGranter.xcodeproj"
+
+        try FileManager.default.createDirectory(atPath: projDir, withIntermediateDirectories: true)
+        try PermissionGranterTemplate.swiftSource().write(toFile: "\(srcDir)/PermissionGranterApp.swift", atomically: true, encoding: .utf8)
+        try PermissionGranterTemplate.infoPlist(bundleId: bundleId).write(toFile: "\(srcDir)/Info.plist", atomically: true, encoding: .utf8)
+        try PermissionGranterTemplate.pbxproj().write(toFile: "\(projDir)/project.pbxproj", atomically: true, encoding: .utf8)
+
+        steps.append(StepResult(step: "generate_project", success: true, message: srcDir))
+        if !globals.useJson { print("Generated project at \(srcDir)") }
+
+        // Step 3: Build
+        if !globals.useJson { print("Building stub app...") }
+        let buildCmd = """
+        cd \(srcDir) && xcodebuild \
+          -scheme PermissionGranter \
+          -destination 'generic/platform=iOS' \
+          -configuration Release \
+          CODE_SIGN_STYLE=Automatic \
+          DEVELOPMENT_TEAM=\(teamId) \
+          PRODUCT_BUNDLE_IDENTIFIER=\(bundleId) \
+          build 2>&1
+        """
+        let (buildOut, buildEc) = shell(buildCmd)
+        guard buildEc == 0 else {
+            let lastLines = buildOut.split(separator: "\n").suffix(10).joined(separator: "\n")
+            steps.append(StepResult(step: "build", success: false, message: lastLines))
+            Output.printError(code: "BUILD_FAILED", message: "xcodebuild failed",
+                            hint: lastLines, useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+
+        // Find the .app
+        let (appPath, _) = shell("find ~/Library/Developer/Xcode/DerivedData -path '*/Release-iphoneos/PermissionGranter.app' -newer \(srcDir)/Info.plist 2>/dev/null | head -1")
+        let app = appPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !app.isEmpty else {
+            steps.append(StepResult(step: "build", success: false, message: "Cannot find built .app"))
+            Output.printError(code: "BUILD_FAILED", message: "Built .app not found",
+                            hint: "Check xcodebuild output", useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+        steps.append(StepResult(step: "build", success: true, message: app))
+        if !globals.useJson { print("Built: \(app)") }
+
+        // Step 4: Install
+        if !globals.useJson { print("Installing on device...") }
+        let (installOut, installEc) = shell("xcrun devicectl device install app --device \(deviceUdid) '\(app)' 2>&1")
+        guard installEc == 0 else {
+            steps.append(StepResult(step: "install", success: false, message: installOut.suffix(200).description))
+            Output.printError(code: "INSTALL_FAILED", message: "devicectl install failed",
+                            hint: String(installOut.suffix(200)), useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+        steps.append(StepResult(step: "install", success: true))
+        if !globals.useJson { print("Installed \(bundleId)") }
+
+        // Step 5: Launch (auto-requests permissions on startup)
+        if !globals.useJson { print("Launching stub app...") }
+        let (_, launchEc) = shell("pymobiledevice3 developer core-device launch-application --udid \(deviceUdid) \(bundleId) 2>&1")
+        if launchEc != 0 {
+            let (_, launchEc2) = shell("xcrun devicectl device process launch --device \(deviceUdid) \(bundleId) 2>&1")
+            guard launchEc2 == 0 else {
+                steps.append(StepResult(step: "launch", success: false))
+                Output.printError(code: "LAUNCH_FAILED", message: "Cannot launch stub app",
+                                hint: "Try manually: pymobiledevice3 developer core-device launch-application \(bundleId)", useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+        }
+        steps.append(StepResult(step: "launch", success: true))
+        if !globals.useJson { print("Launched \(bundleId)") }
+
+        // Step 6: Accept permission dialogs via DTX
+        if !globals.useJson { print("Accepting permission dialogs...") }
+        Thread.sleep(forTimeInterval: 2.0)
+
+        var granted = 0
+        var dialogTexts: [String] = []
+        let maxDialogs = 10
+
+        for i in 0..<maxDialogs {
+            if i > 0 { Thread.sleep(forTimeInterval: 1.0) }
+
+            // Try DTX accessibility to find and press Allow buttons
+            let (pressOut, pressEc) = shell("""
+            pymobiledevice3 developer dtx accessibility list-items --udid \(deviceUdid) 2>/dev/null | \
+            python3 -c "
+import sys, json
+items = json.load(sys.stdin)
+for item in items:
+    label = item.get('caption', '')
+    if 'Allow' in label and 'Don' not in label:
+        print(item.get('estimated_uid', ''))
+        break
+" 2>/dev/null
+""")
+
+            let uid = pressOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !uid.isEmpty && pressEc == 0 {
+                let (_, tapEc) = shell("pymobiledevice3 developer dtx accessibility perform-press --element-uid '\(uid)' --udid \(deviceUdid) 2>/dev/null")
+                if tapEc == 0 {
+                    granted += 1
+                    dialogTexts.append("Dialog \(i+1): accepted")
+                    if !globals.useJson { print("  Accepted dialog \(i+1)") }
+                    continue
+                }
+            }
+
+            // Wait and retry once
+            Thread.sleep(forTimeInterval: Double(dialogTimeout))
+            let (pressOut2, pressEc2) = shell("""
+            pymobiledevice3 developer dtx accessibility list-items --udid \(deviceUdid) 2>/dev/null | \
+            python3 -c "
+import sys, json
+items = json.load(sys.stdin)
+for item in items:
+    label = item.get('caption', '')
+    if 'Allow' in label and 'Don' not in label:
+        print(item.get('estimated_uid', ''))
+        break
+" 2>/dev/null
+""")
+            let uid2 = pressOut2.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !uid2.isEmpty && pressEc2 == 0 {
+                let (_, tapEc2) = shell("pymobiledevice3 developer dtx accessibility perform-press --element-uid '\(uid2)' --udid \(deviceUdid) 2>/dev/null")
+                if tapEc2 == 0 {
+                    granted += 1
+                    dialogTexts.append("Dialog \(i+1): accepted (retry)")
+                    if !globals.useJson { print("  Accepted dialog \(i+1) (retry)") }
+                    continue
+                }
+            }
+
+            // No more dialogs
+            break
+        }
+
+        steps.append(StepResult(step: "grant_dialogs", success: granted > 0, message: "\(granted) dialog(s) accepted"))
+        if !globals.useJson { print("Granted \(granted) permission(s)") }
+
+        // Step 7: Cleanup
+        try? FileManager.default.removeItem(atPath: tmpDir)
+        if !keep {
+            let (_, _) = shell("pymobiledevice3 developer core-device process terminate --udid \(deviceUdid) \(bundleId) 2>/dev/null")
+        }
+
+        let result = PreGrantResult(bundleId: bundleId, granted: granted, dialogs: dialogTexts, steps: steps)
+        if globals.useJson { print(Output.json(result)) }
+        else { print("\nDone: \(granted) permission(s) pre-granted for \(bundleId)") }
+    }
+
+    private func shell(_ command: String) -> (String, Int32) {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", command]
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try? process.run()
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return (String(data: data, encoding: .utf8) ?? "", process.terminationStatus)
+    }
+
 }
 
 // MARK: - WDA Auth
