@@ -147,6 +147,21 @@ public struct DeviceBridge {
         }
     }
 
+    /// Press the first element whose caption contains one of the given labels (single DTX connection).
+    public func pressFirstMatchingLabel(_ labels: [String]) throws -> String? {
+        let labelsJson = try String(data: JSONSerialization.data(withJSONObject: labels), encoding: .utf8) ?? "[]"
+        let result = Self.runPython3(Self.dtxPressByLabelsScript, args: [udid, labelsJson], timeout: 30)
+        guard result.1 == 0 else {
+            throw DeviceError.commandFailed("DTX press-by-labels failed: \(result.0)")
+        }
+        if let data = result.0.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let pressed = json["pressed"] as? String {
+            return pressed
+        }
+        return nil
+    }
+
     // MARK: - WDA (WebDriverAgent)
 
     public func wdaTap(label: String, passcode: String? = nil) throws {
@@ -295,9 +310,34 @@ public struct DeviceBridge {
 
     // MARK: - Python Scripts (embedded)
 
+    static let dtxPressByLabelsScript = """
+    import asyncio, json, sys, os
+    async def main():
+        from pymobiledevice3.remote.userspace_tunnel import establish_userspace_rsd
+        from pymobiledevice3.services.accessibilityaudit import AccessibilityAudit
+        udid = sys.argv[1]
+        labels = json.loads(sys.argv[2])
+        labels_lower = [l.lower() for l in labels]
+        rsd = await establish_userspace_rsd(serial=udid)
+        async with AccessibilityAudit(lockdown=rsd) as audit:
+            async for el in audit.iter_elements():
+                caption = el.caption or ""
+                parts = [p.strip() for p in caption.rsplit(",", 1)]
+                el_label = parts[0] if len(parts) >= 2 else caption
+                if el_label.lower() in labels_lower:
+                    await audit.perform_press(el.element.identifier)
+                    print(json.dumps({"success": True, "pressed": el_label}))
+                    sys.stdout.flush()
+                    os._exit(0)
+            print(json.dumps({"error": "no_match"}))
+            sys.stdout.flush()
+            os._exit(1)
+    asyncio.run(main())
+    """
+
     static let dtxPressScript = """
-    import asyncio, json, sys
-    from pymobiledevice3.lockdown import create_using_usbmux
+    import asyncio, json, sys, os
+    from pymobiledevice3.remote.userspace_tunnel import establish_userspace_rsd
     from pymobiledevice3.services.accessibilityaudit import AccessibilityAudit
     async def main():
         udid, mode = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "id"
@@ -307,21 +347,24 @@ public struct DeviceBridge {
         else:
             target = sys.argv[2]
             mode = "id"
-        lockdown = await create_using_usbmux(serial=udid)
-        async with AccessibilityAudit(lockdown=lockdown) as audit:
+        rsd = await establish_userspace_rsd(serial=udid)
+        async with AccessibilityAudit(lockdown=rsd) as audit:
             async for el in audit.iter_elements():
                 caption = el.caption or ""
                 uid = el.estimated_uid if hasattr(el, 'estimated_uid') else ""
                 if mode == "--caption" and target.lower() in caption.lower():
                     await audit.perform_press(el.element.identifier)
                     print(json.dumps({"success": True, "pressed": caption}))
-                    return
+                    sys.stdout.flush()
+                    os._exit(0)
                 elif mode == "id" and uid == target:
                     await audit.perform_press(el.element.identifier)
                     print(json.dumps({"success": True, "pressed": caption}))
-                    return
+                    sys.stdout.flush()
+                    os._exit(0)
             print(json.dumps({"error": "not_found"}))
-            sys.exit(1)
+            sys.stdout.flush()
+            os._exit(1)
     asyncio.run(main())
     """
 

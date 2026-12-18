@@ -133,21 +133,19 @@ public struct DeviceWDA {
     }
 
     public func acceptAlert() throws {
-        guard let button = try findAlertButton(labels: Self.acceptLabels),
-              let ident = button.identifier else {
+        let bridge = DeviceBridge(udid: udid)
+        guard let pressed = try bridge.pressFirstMatchingLabel(Self.acceptLabels) else {
             throw WDAError.noAlert
         }
-        let bridge = DeviceBridge(udid: udid)
-        try bridge.pressElement(identifier: ident)
+        _ = pressed
     }
 
     public func dismissAlert() throws {
-        guard let button = try findAlertButton(labels: Self.dismissLabels),
-              let ident = button.identifier else {
+        let bridge = DeviceBridge(udid: udid)
+        guard let pressed = try bridge.pressFirstMatchingLabel(Self.dismissLabels) else {
             throw WDAError.noAlert
         }
-        let bridge = DeviceBridge(udid: udid)
-        try bridge.pressElement(identifier: ident)
+        _ = pressed
     }
 
     public func isAlertPresent() -> Bool {
