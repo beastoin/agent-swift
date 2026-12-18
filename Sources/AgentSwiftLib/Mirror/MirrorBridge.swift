@@ -189,18 +189,14 @@ public struct MirrorBridge {
         #if canImport(AppKit)
         let info = try windowInfo()
         let screenPoint = Self.iosPointToScreen(CGPoint(x: x, y: y), windowInfo: info)
+        let pid = Self.resolvePid()
+        let windowID = Self.resolveWindowID(pid: pid)
 
-        Self.activateMirrorApp()
-
-        guard let mouseDown = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
-                                       mouseCursorPosition: screenPoint, mouseButton: .left),
-              let mouseUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
-                                     mouseCursorPosition: screenPoint, mouseButton: .left) else {
-            throw MirrorError.clickFailed("cannot create CGEvent")
+        guard let pid = pid, let wid = windowID, SkyLightBridge.shared.canPostToPid else {
+            throw MirrorError.clickFailed("SkyLight background delivery not available")
         }
-        mouseDown.post(tap: .cgSessionEventTap)
-        Thread.sleep(forTimeInterval: 0.05)
-        mouseUp.post(tap: .cgSessionEventTap)
+
+        EventStamping.backgroundClick(at: screenPoint, pid: Int(pid), windowID: CGWindowID(wid))
         #else
         throw MirrorError.clickFailed("not available on this platform")
         #endif
@@ -211,9 +207,15 @@ public struct MirrorBridge {
         let info = try windowInfo()
         let startPoint = Self.iosPointToScreen(CGPoint(x: fromX, y: fromY), windowInfo: info)
         let endPoint = Self.iosPointToScreen(CGPoint(x: toX, y: toY), windowInfo: info)
+        let pid = Self.resolvePid()
+        let windowID = Self.resolveWindowID(pid: pid)
 
-        Self.activateMirrorApp()
+        guard let pid = pid, let wid = windowID, SkyLightBridge.shared.canPostToPid else {
+            throw MirrorError.swipeFailed("SkyLight background delivery not available")
+        }
 
+        let pid32 = Int32(pid)
+        let bridge = SkyLightBridge.shared
         let swipeDuration = duration ?? 0.3
         let steps = max(Int(swipeDuration * 60), 10)
         let dx = (endPoint.x - startPoint.x) / Double(steps)
@@ -224,7 +226,10 @@ public struct MirrorBridge {
                                        mouseCursorPosition: startPoint, mouseButton: .left) else {
             throw MirrorError.swipeFailed("cannot create mouseDown event")
         }
-        mouseDown.post(tap: .cgSessionEventTap)
+        EventStamping.stampPID(mouseDown, pid: Int(pid))
+        EventStamping.stampWindow(mouseDown, windowID: CGWindowID(wid))
+        EventStamping.setWindowLocation(mouseDown, point: startPoint)
+        bridge.postToPid(pid32, event: mouseDown)
 
         for i in 1...steps {
             let current = CGPoint(x: startPoint.x + dx * Double(i), y: startPoint.y + dy * Double(i))
@@ -232,7 +237,10 @@ public struct MirrorBridge {
                                       mouseCursorPosition: current, mouseButton: .left) else {
                 continue
             }
-            drag.post(tap: .cgSessionEventTap)
+            EventStamping.stampPID(drag, pid: Int(pid))
+            EventStamping.stampWindow(drag, windowID: CGWindowID(wid))
+            EventStamping.setWindowLocation(drag, point: current)
+            bridge.postToPid(pid32, event: drag)
             Thread.sleep(forTimeInterval: stepDelay)
         }
 
@@ -240,7 +248,10 @@ public struct MirrorBridge {
                                      mouseCursorPosition: endPoint, mouseButton: .left) else {
             throw MirrorError.swipeFailed("cannot create mouseUp event")
         }
-        mouseUp.post(tap: .cgSessionEventTap)
+        EventStamping.stampPID(mouseUp, pid: Int(pid))
+        EventStamping.stampWindow(mouseUp, windowID: CGWindowID(wid))
+        EventStamping.setWindowLocation(mouseUp, point: endPoint)
+        bridge.postToPid(pid32, event: mouseUp)
         #else
         throw MirrorError.swipeFailed("not available on this platform")
         #endif
@@ -275,11 +286,13 @@ public struct MirrorBridge {
     // MARK: - Internal
 
     #if canImport(AppKit)
-    private static func activateMirrorApp() {
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
-            app.activate()
-            Thread.sleep(forTimeInterval: 0.1)
-        }
+    private static func resolvePid() -> pid_t? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first?.processIdentifier
+    }
+
+    private static func resolveWindowID(pid: pid_t?) -> CGWindowID? {
+        guard let pid = pid else { return nil }
+        return EventStamping.resolveWindowID(pid: Int(pid))
     }
     #endif
 

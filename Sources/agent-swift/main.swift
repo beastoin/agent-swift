@@ -9,7 +9,7 @@ struct AgentSwift: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent-swift",
         abstract: "CLI for AI agents to control macOS apps via Accessibility API",
-        version: "0.16.1",
+        version: "0.16.2",
         subcommands: [
             DoctorCommand.self,
             ConnectCommand.self,
@@ -625,6 +625,10 @@ struct ConnectCommand: ParsableCommand {
         session.bundleId = MirrorBridge.bundleId
         session.connectedAt = now
         session.mirrorMode = true
+
+        if let pid = mirrorPid, let wid = EventStamping.resolveWindowID(pid: pid) {
+            session.windowID = Int(wid)
+        }
 
         try store.save(session)
 
@@ -1331,7 +1335,7 @@ struct PressCommand: ParsableCommand {
         let target = elements[index]
         var acted = false
         var pressMethod = "ax"
-        let useBackground = background || ProcessInfo.processInfo.environment["AGENT_SWIFT_BACKGROUND"] == "1"
+        let useBackground = background || session.isMirrorMode || ProcessInfo.processInfo.environment["AGENT_SWIFT_BACKGROUND"] == "1"
 
         // Default: prefer coordinate click (respects visual z-order for overlays)
         // --prefer-ax: use AXPress first (legacy behavior)
@@ -1581,7 +1585,7 @@ struct FillCommand: ParsableCommand {
         }
 
         let resolved = try resolveRef(ref, session: session, pid: pid, useJson: globals.useJson)
-        let useBackground = background || ProcessInfo.processInfo.environment["AGENT_SWIFT_BACKGROUND"] == "1"
+        let useBackground = background || session.isMirrorMode || ProcessInfo.processInfo.environment["AGENT_SWIFT_BACKGROUND"] == "1"
 
         if useBackground {
             // Background fill: use AX semantic via EventStamping (replace mode)
@@ -2605,7 +2609,7 @@ struct ScrollCommand: ParsableCommand {
         switch target {
         case "up", "down":
             let scrollAmount = target == "up" ? Int32(amount) : -Int32(amount)
-            let useBackground = background || ProcessInfo.processInfo.environment["AGENT_SWIFT_BACKGROUND"] == "1"
+            let useBackground = background || session.isMirrorMode || ProcessInfo.processInfo.environment["AGENT_SWIFT_BACKGROUND"] == "1"
 
             if useBackground, let wid = session.windowID, SkyLightBridge.shared.canPostToPid {
                 // Background scroll: PID-targeted via SkyLight
@@ -3101,11 +3105,12 @@ struct ClickCommand: ParsableCommand {
                 print(Output.json(ClickResult(
                     clicked: clickLabel, x: tapX, y: tapY, success: true,
                     mode: "mirror",
+                    delivery: "background",
                     iosPoint: ["x": tapX, "y": tapY],
                     screenPoint: ["x": screenPoint.x, "y": screenPoint.y]
                 )))
             } else {
-                print("Tapped iOS (\(Int(tapX)), \(Int(tapY))) → screen (\(Int(screenPoint.x)), \(Int(screenPoint.y)))")
+                print("Tapped iOS (\(Int(tapX)), \(Int(tapY))) → screen (\(Int(screenPoint.x)), \(Int(screenPoint.y))) [background]")
             }
         } catch let error as MirrorError {
             Output.printError(code: error.code, message: error.description,
