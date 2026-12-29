@@ -271,6 +271,9 @@ public struct DeviceBridge {
         public var deviceCount: Int = 0
         public var devices: [DeviceInfo] = []
         public var dtxAccessible: Bool = false
+        public var wdaInstalled: Bool = false
+        public var ddiVersion: String?
+        public var ddiSufficient: Bool = false
         public var errors: [String] = []
     }
 
@@ -303,9 +306,44 @@ public struct DeviceBridge {
             } else {
                 result.errors.append("DTX accessibility not reachable")
             }
+
+            result.ddiVersion = bridge.getDDIVersion()
+            if let ver = result.ddiVersion {
+                result.ddiSufficient = Self.isDDISufficient(ver)
+            }
+
+            result.wdaInstalled = bridge.isWdaInstalled()
         }
 
         return result
+    }
+
+    public func getDDIVersion() -> String? {
+        let (output, exitCode) = Self.runPymobiledevice3([
+            "mounter", "list", "--udid", udid
+        ], timeout: 15)
+        guard exitCode == 0, let data = output.data(using: .utf8) else { return nil }
+        guard let jsonArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let first = jsonArray.first,
+              let versionInfo = first["PersonalizedImageVersionInfo"] as? [String: Any],
+              let buildVersion = versionInfo["ProductBuildVersion"] as? String else {
+            return nil
+        }
+        return buildVersion
+    }
+
+    static func isDDISufficient(_ buildVersion: String) -> Bool {
+        let digits = buildVersion.prefix(while: { $0.isNumber })
+        guard let major = Int(digits) else { return false }
+        return major >= 27
+    }
+
+    public func isWdaInstalled() -> Bool {
+        let (output, exitCode) = Self.runPymobiledevice3([
+            "developer", "core-device", "list-apps", "--udid", udid
+        ], timeout: 30)
+        guard exitCode == 0 else { return false }
+        return output.contains("com.facebook.WebDriverAgentRunner")
     }
 
     // MARK: - Python Scripts (embedded)
@@ -596,6 +634,45 @@ public struct DeviceBridge {
             if !path.isEmpty { return path }
         }
         return nil
+    }
+
+    public static func shellRun(_ executable: String, _ args: [String], timeout: TimeInterval = 30) -> (String, Int32) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        let pipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = errPipe
+        do {
+            try process.run()
+        } catch {
+            return ("Failed to run \(executable): \(error)", 1)
+        }
+
+        let group = DispatchGroup()
+        var stdoutData = Data()
+        var stderrData = Data()
+        group.enter()
+        DispatchQueue.global().async { stdoutData = pipe.fileHandleForReading.readDataToEndOfFile(); group.leave() }
+        group.enter()
+        DispatchQueue.global().async { stderrData = errPipe.fileHandleForReading.readDataToEndOfFile(); group.leave() }
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        timer.schedule(deadline: .now() + timeout)
+        let timedOut = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+        timedOut.initialize(to: false)
+        timer.setEventHandler { if process.isRunning { timedOut.pointee = true; process.terminate() } }
+        timer.resume()
+        process.waitUntilExit()
+        timer.cancel()
+        group.wait()
+        let didTimeout = timedOut.pointee
+        timedOut.deallocate()
+        if didTimeout { return ("command timed out after \(Int(timeout))s", 124) }
+        let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
+        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
+        return (stdout.isEmpty ? stderr : stdout, process.terminationStatus)
     }
 
     private static func shellCommand(_ executable: String, _ args: [String]) -> (String, Int32) {

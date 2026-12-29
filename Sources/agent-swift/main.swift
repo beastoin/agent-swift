@@ -9,7 +9,7 @@ struct AgentSwift: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent-swift",
         abstract: "CLI for AI agents to control macOS apps via Accessibility API",
-        version: "0.17.1",
+        version: "0.18.0",
         subcommands: [
             DoctorCommand.self,
             ConnectCommand.self,
@@ -34,6 +34,7 @@ struct AgentSwift: ParsableCommand {
             AlertCommand.self,
             PermissionCommand.self,
             WdaAuthCommand.self,
+            SetupWdaCommand.self,
             SchemaCommand.self
         ]
     )
@@ -265,6 +266,26 @@ struct DoctorCommand: ParsableCommand {
                         ? "DTX accessibility reachable"
                         : "DTX accessibility not reachable — WDA fallback needed",
                     fix: doctorResult.dtxAccessible ? nil : "Ensure Developer Mode is enabled on the device"
+                ))
+
+                if let ddiVer = doctorResult.ddiVersion {
+                    checks.append(Check(
+                        name: "ddi_version",
+                        status: doctorResult.ddiSufficient ? "pass" : "warn",
+                        message: doctorResult.ddiSufficient
+                            ? "DDI version \(ddiVer) (HID services available)"
+                            : "DDI version \(ddiVer) — HID tap/keyboard blocked (needs 27B52+)",
+                        fix: doctorResult.ddiSufficient ? nil : "Update DDI while device is unlocked: pymobiledevice3 mounter auto-mount --replace --udid <UDID>"
+                    ))
+                }
+
+                checks.append(Check(
+                    name: "wda_installed",
+                    status: doctorResult.wdaInstalled ? "pass" : "warn",
+                    message: doctorResult.wdaInstalled
+                        ? "WebDriverAgent installed on device"
+                        : "WebDriverAgent not installed — alert accept/dismiss requires WDA for permission dialogs",
+                    fix: doctorResult.wdaInstalled ? nil : "Install WDA: agent-swift setup-wda --udid <UDID>"
                 ))
             }
             for errMsg in doctorResult.errors {
@@ -5342,6 +5363,12 @@ func allSchemas() -> [CommandSchema] { return [
             .init(name: "--timeout", type: "int", defaultValue: "2000"),
             .init(name: "--json", type: "bool", defaultValue: "false")
         ], exitCodes: ["0": "success", "2": "error"]),
+    CommandSchema(name: "setup-wda", description: "Install WebDriverAgent on a physical iOS device (required for alert accept/dismiss on permission dialogs)",
+        args: [], flags: [
+            .init(name: "--udid", type: "string", defaultValue: nil),
+            .init(name: "--team-id", type: "string", defaultValue: "P83NR487HZ"),
+            .init(name: "--json", type: "bool", defaultValue: "false")
+        ], exitCodes: ["0": "success", "2": "error"]),
     CommandSchema(name: "schema", description: "Show command schema",
         args: [.init(name: "command", type: "string", required: false)],
         flags: [], exitCodes: ["0": "success", "2": "error"]),
@@ -6036,6 +6063,103 @@ struct WdaAuthCommand: ParsableCommand {
         } else {
             print("XCTest authorized. Passcode saved for automatic WDA use.")
         }
+    }
+}
+
+struct SetupWdaCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "setup-wda",
+        abstract: "Install WebDriverAgent on a physical iOS device (required for alert accept/dismiss on permission dialogs)"
+    )
+
+    @OptionGroup var globals: GlobalOptions
+
+    @Option(name: .long, help: "Target device UDID")
+    var udid: String?
+
+    @Option(name: .long, help: "Xcode development team ID")
+    var teamId: String = "P83NR487HZ"
+
+    struct SetupWdaResult: Codable {
+        let installed: Bool
+        let udid: String
+        let message: String
+    }
+
+    func run() throws {
+        let resolvedUdid: String
+        if let u = udid {
+            resolvedUdid = u
+        } else {
+            let store = SessionStore()
+            let session = store.load()
+            if let u = session.deviceUDID {
+                resolvedUdid = u
+            } else if let devices = try? DeviceBridge.listDevices(), let first = devices.first {
+                resolvedUdid = first.udid
+            } else {
+                Output.printError(code: "NO_DEVICE", message: "No device specified and none found",
+                                hint: "Use --udid <UDID> or connect a device", useJson: globals.useJson)
+                throw ExitCode(2)
+            }
+        }
+
+        if globals.dryRun {
+            if globals.useJson { print(Output.json(SetupWdaResult(installed: false, udid: resolvedUdid, message: "dry-run"))) }
+            else { print("[dry-run] Would install WDA on \(resolvedUdid)") }
+            return
+        }
+
+        if !globals.useJson { print("Cloning WebDriverAgent...") }
+        let tmpDir = "/tmp/agent-swift-wda-\(ProcessInfo.processInfo.processIdentifier)"
+        let (_, cloneCode) = DeviceBridge.shellRun("/usr/bin/env",
+            ["git", "clone", "--depth", "1", "https://github.com/appium/WebDriverAgent.git", tmpDir], timeout: 60)
+        guard cloneCode == 0 else {
+            Output.printError(code: "WDA_CLONE_FAILED", message: "Failed to clone WebDriverAgent",
+                            hint: "Check network and git access", useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+
+        if !globals.useJson { print("Unlocking keychain...") }
+        _ = DeviceBridge.shellRun("/usr/bin/security",
+            ["unlock-keychain", "-p", "abcxyz", "\(NSHomeDirectory())/Library/Keychains/login.keychain-db"], timeout: 10)
+
+        if !globals.useJson { print("Building WDA for device \(resolvedUdid)...") }
+        let derivedData = "\(tmpDir)/build"
+        let (buildOut, buildCode) = DeviceBridge.shellRun("/usr/bin/env", [
+            "xcrun", "xcodebuild", "build-for-testing",
+            "-project", "\(tmpDir)/WebDriverAgent.xcodeproj",
+            "-scheme", "WebDriverAgentRunner",
+            "-destination", "id=\(resolvedUdid)",
+            "-derivedDataPath", derivedData,
+            "CODE_SIGN_STYLE=Automatic",
+            "DEVELOPMENT_TEAM=\(teamId)",
+            "-allowProvisioningUpdates"
+        ], timeout: 300)
+        guard buildCode == 0 else {
+            Output.printError(code: "WDA_BUILD_FAILED", message: "WDA build failed",
+                            hint: buildOut.suffix(200).description, useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+
+        if !globals.useJson { print("Installing WDA on device...") }
+        let appPath = "\(derivedData)/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
+        let (installOut, installCode) = DeviceBridge.shellRun("/usr/bin/env", [
+            "xcrun", "devicectl", "device", "install", "app",
+            "--device", resolvedUdid, appPath
+        ], timeout: 120)
+        guard installCode == 0 else {
+            Output.printError(code: "WDA_INSTALL_FAILED", message: "WDA install failed",
+                            hint: installOut.suffix(200).description, useJson: globals.useJson)
+            throw ExitCode(2)
+        }
+
+        try? FileManager.default.removeItem(atPath: tmpDir)
+
+        let result = SetupWdaResult(installed: true, udid: resolvedUdid,
+                                     message: "WebDriverAgent installed — alert accept/dismiss now works on permission dialogs")
+        if globals.useJson { print(Output.json(result)) }
+        else { print("✓ WDA installed on \(resolvedUdid). Use: agent-swift alert accept") }
     }
 }
 

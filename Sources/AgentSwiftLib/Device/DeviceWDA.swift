@@ -133,19 +133,43 @@ public struct DeviceWDA {
     }
 
     public func acceptAlert() throws {
+        if let label = try wdaTapFirstMatch(Self.acceptLabels) {
+            _ = label
+            return
+        }
         let bridge = DeviceBridge(udid: udid)
-        guard let pressed = try bridge.pressFirstMatchingLabel(Self.acceptLabels) else {
+        guard let _ = try bridge.pressFirstMatchingLabel(Self.acceptLabels) else {
             throw WDAError.noAlert
         }
-        _ = pressed
     }
 
     public func dismissAlert() throws {
+        if let label = try wdaTapFirstMatch(Self.dismissLabels) {
+            _ = label
+            return
+        }
         let bridge = DeviceBridge(udid: udid)
-        guard let pressed = try bridge.pressFirstMatchingLabel(Self.dismissLabels) else {
+        guard let _ = try bridge.pressFirstMatchingLabel(Self.dismissLabels) else {
             throw WDAError.noAlert
         }
-        _ = pressed
+    }
+
+    private func wdaTapFirstMatch(_ labels: [String]) throws -> String? {
+        for label in labels {
+            let (output, exitCode) = DeviceBridge.runPymobiledevice3([
+                "developer", "wda", "tap",
+                "--xctrunner", "com.facebook.WebDriverAgentRunner.xctrunner",
+                "--using", "label",
+                "--udid", udid,
+                label
+            ], timeout: 90)
+            if exitCode == 0 { return label }
+            if output.contains("No element found") { continue }
+            if output.contains("not installed") || output.contains("xctrunner") {
+                return nil
+            }
+        }
+        return nil
     }
 
     public func isAlertPresent() -> Bool {
